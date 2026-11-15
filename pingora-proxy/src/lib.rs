@@ -742,6 +742,11 @@ where
     /// the cache-fill continuation does, and mark the downstream connection
     /// non-reusable. Off by default => zero behavior change.
     downstream_finished_early: bool,
+    /// streamscope REQMOD support: the total a request body a filter consumed may spend
+    /// waiting on an h2 upstream's flow-control window while it is released
+    /// ([`Session::set_release_write_timeout`]). `None` => each grant is bounded by the
+    /// peer's `write_timeout` alone, as upstream bounds any h2 body write.
+    release_write_timeout: Option<Duration>,
 }
 
 impl<DS> Session<DS>
@@ -781,7 +786,30 @@ where
             held_response_header: None,
             response_header_override: None,
             downstream_finished_early: false,
+            release_write_timeout: None,
         }
+    }
+
+    /// streamscope REQMOD support. Bound the release of a request body a filter consumed
+    /// (§9 of streamscope's fork guide) as a whole: on an h2 upstream it may spend `total`
+    /// in all waiting for flow-control grants, however many it takes. Call it from
+    /// `ProxyHttp::upstream_peer`.
+    ///
+    /// The peer's `write_timeout` bounds each grant, so an upstream that grants a window a
+    /// little inside it, again and again, holds a released body for as long as it keeps
+    /// doing so; the read timeout cannot end it either, since each grant the upstream
+    /// accepts renews it (§19). Only the time spent waiting for a grant is charged, so a
+    /// loop busy with the response is not cut for that. A cut ends the stream with
+    /// `RST_STREAM(CANCEL)` and fails the request as `WriteTimedout`. The h1 driver needs
+    /// none of this: it writes the release in one `write_body`, which `write_timeout`
+    /// already bounds as a whole.
+    pub fn set_release_write_timeout(&mut self, total: Option<Duration>) {
+        self.release_write_timeout = total;
+    }
+
+    /// The total set by [`Session::set_release_write_timeout`].
+    pub fn release_write_timeout(&self) -> Option<Duration> {
+        self.release_write_timeout
     }
 
     /// streamscope RESPMOD block-page support. Request (or clear) holding the
