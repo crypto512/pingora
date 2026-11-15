@@ -378,12 +378,17 @@ where
                 let upstream_read_timeout =
                     e.esource == ErrorSource::Upstream && matches!(e.etype, ReadTimedout);
                 let downstream_error = e.esource == ErrorSource::Downstream;
+                // A consumed body's release that timed out (§9 of streamscope's fork guide)
+                // leaves the stream open without END_STREAM; cancel it so the upstream
+                // releases it now. Unlike a read timeout this marks no connection for
+                // shutdown: an upstream not reading one stream says nothing of the others.
+                let upstream_write_timeout =
+                    e.esource == ErrorSource::Upstream && matches!(e.etype, WriteTimedout);
                 // On application level upstream read timeouts, send RST_STREAM CANCEL,
                 // we know we have not received END_STREAM at this point since we read timed out.
                 // Also cancel the upstream stream when downstream goes away/resets so the
                 // upstream peer can release the stream promptly.
-                // TODO: implement for write timeouts?
-                if upstream_read_timeout || downstream_error {
+                if upstream_read_timeout || downstream_error || upstream_write_timeout {
                     client_body.send_reset(h2::Reason::CANCEL);
                     if upstream_read_timeout {
                         // Mark the underlying H2 connection for shutdown so it's not used
@@ -646,6 +651,8 @@ where
                 .await?;
             release = Some(data.unwrap_or_default());
         }
+        // What the release may spend waiting on the upstream's window, in all.
+        let mut release_budget = session.release_write_timeout();
 
         // retry, send buffer if it exists
         #[cfg(not(feature = "early_body_buffer"))]
@@ -841,9 +848,11 @@ where
 
                 // A consumed body's release: one flow-control grant per iteration, so the
                 // response keeps flowing beside it and every grant the upstream accepted
-                // renews the read timeout. A failed write is handled as the body read's is
-                // above: the request is done, and the response is still drained.
-                released = release_one_grant(client_body, &mut release, write_timeout), if release.is_some() => {
+                // renews the read timeout. A release whose total is spent fails the request
+                // (`Session::set_release_write_timeout`; the stream is reset on the way
+                // out). Any other failed write is handled as the body read's is above: the
+                // request is done, and the response is still drained.
+                released = release_one_grant(client_body, &mut release, write_timeout, &mut release_budget), if release.is_some() => {
                     match released {
                         Ok(ended) => {
                             if let Some(progress) = progress {
@@ -852,6 +861,11 @@ where
                             if ended {
                                 release = None;
                             }
+                        }
+                        Err(e) if e.etype() == &WriteTimedout
+                            && release_budget == Some(Duration::ZERO) =>
+                        {
+                            return Err(e.into_up());
                         }
                         Err(e) => {
                             warn!("Upstream h2 body send error: {e}");
@@ -1433,10 +1447,30 @@ where
     }
 }
 
+/// Charges the time one wait for a grant took to the release's budget when the wait ends,
+/// however it ends.
+struct ReleaseWait<'a> {
+    left: &'a mut Duration,
+    since: std::time::Instant,
+}
+
+impl Drop for ReleaseWait<'_> {
+    fn drop(&mut self) {
+        *self.left = self.left.saturating_sub(self.since.elapsed());
+    }
+}
+
 /// Write one flow-control grant of a released request body, ending the stream with its
-/// last byte — or, for a release that is empty, a standalone END_STREAM. The wait for the
-/// grant is bounded by `write_timeout`, as [`write_body`]'s is. Returns whether the stream
-/// was ended. Pends forever on no release, so a select branch can hold it disabled.
+/// last byte — or, for a release that is empty, a standalone END_STREAM. Returns whether
+/// the stream was ended. Pends forever on no release, so a select branch can hold it
+/// disabled.
+///
+/// Each wait for a grant is bounded by `write_timeout`, as [`write_body`]'s is, and all of
+/// them together by `budget`, what is left of the session's
+/// [`release_write_timeout`](Session::set_release_write_timeout): the time each wait took
+/// is charged to it when the wait ends — granted, timed out, or cancelled by the duplex
+/// `select!` taking another branch — so only time spent waiting on the upstream's window
+/// is spent, however the waits are split up.
 ///
 /// Cancel-safe: the only await is the grant, and a grant not yet spent stays assigned to
 /// the stream for the next call.
@@ -1444,6 +1478,7 @@ async fn release_one_grant(
     writer: &mut h2::SendStream<Bytes>,
     release: &mut Option<Bytes>,
     write_timeout: Option<Duration>,
+    budget: &mut Option<Duration>,
 ) -> Result<bool> {
     let Some(remaining) = release.as_mut() else {
         return std::future::pending().await;
@@ -1461,15 +1496,33 @@ async fn release_one_grant(
             Some(ready) => ready.or_err(H2Error, "while waiting for capacity"),
         }
     };
-    let granted = match write_timeout {
-        Some(t) => match tokio::time::timeout(t, grant).await {
-            Ok(granted) => granted?,
-            Err(_) => Error::e_explain(
-                WriteTimedout,
-                format!("while writing h2 request body, timeout: {t:?}"),
-            )?,
-        },
-        None => grant.await?,
+    let left = *budget;
+    let _spent = budget.as_mut().map(|left| ReleaseWait {
+        left,
+        since: std::time::Instant::now(),
+    });
+    let granted = match (write_timeout, left) {
+        (None, None) => grant.await?,
+        (write_timeout, left) => {
+            // The tighter of the two; tokio's timeout polls the grant first, so a grant
+            // already waiting is taken even from a budget spent to the last instant.
+            let limit = write_timeout
+                .into_iter()
+                .chain(left)
+                .min()
+                .unwrap_or_default();
+            match tokio::time::timeout(limit, grant).await {
+                Ok(granted) => granted?,
+                Err(_) if left == Some(limit) => Error::e_explain(
+                    WriteTimedout,
+                    "while releasing h2 request body: its total release timeout is spent",
+                )?,
+                Err(_) => Error::e_explain(
+                    WriteTimedout,
+                    format!("while writing h2 request body, timeout: {limit:?}"),
+                )?,
+            }
+        }
     };
     let chunk = remaining.split_to(granted.min(remaining.len()));
     let ended = remaining.is_empty();
@@ -2682,7 +2735,8 @@ mod request_body_progress_tests {
 
     /// Wide against the pace below, so a loaded test runner cannot starve a renewal.
     const READ_TIMEOUT: Duration = Duration::from_millis(500);
-    const PACE: Duration = Duration::from_millis(50);
+    /// What a `SlowEcho` origin waits before it grants back each DATA frame.
+    pub(super) const PACE: Duration = Duration::from_millis(50);
     /// Three read timeouts of upload at `PACE`.
     const CHUNKS: usize = 30;
     const CHUNK: &[u8] = &[b'u'; 100];
@@ -2743,9 +2797,13 @@ mod request_body_progress_tests {
                         Origin::Echo | Origin::SlowEcho => Bytes::from(received),
                         Origin::HeadAfterBody | Origin::HeadFirst => Bytes::from_static(b"ok"),
                     };
-                    let mut send = send
+                    // A stream the proxy reset (a release it cut) takes no response.
+                    let Some(mut send) = send
                         .take()
-                        .unwrap_or_else(|| respond.send_response(head(), false).unwrap());
+                        .or_else(|| respond.send_response(head(), false).ok())
+                    else {
+                        return;
+                    };
                     let _ = send.send_data(answer, true);
                 });
             }
@@ -2851,7 +2909,7 @@ mod request_body_progress_tests {
 
 #[cfg(test)]
 mod consumed_request_body_tests {
-    use super::request_body_progress_tests::{stream_to, Origin};
+    use super::request_body_progress_tests::{stream_to, Origin, PACE};
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2908,7 +2966,19 @@ mod consumed_request_body_tests {
         origin: Origin,
         head: &str,
         body: &[u8],
+        ctx: Option<Bytes>,
+    ) -> (Option<Box<Error>>, Option<Bytes>, String) {
+        consumed_then_proxied_within(origin, head, body, ctx, None).await
+    }
+
+    /// [`consumed_then_proxied`] with the session's release bounded by `release_total`
+    /// ([`Session::set_release_write_timeout`]).
+    async fn consumed_then_proxied_within(
+        origin: Origin,
+        head: &str,
+        body: &[u8],
         mut ctx: Option<Bytes>,
+        release_total: Option<Duration>,
     ) -> (Option<Box<Error>>, Option<Bytes>, String) {
         let proxy = HttpProxy::new(ReleaseAdapted, Arc::new(ServerConf::default()));
         // Room for the whole request and answer, so neither side waits on the other.
@@ -2931,6 +3001,7 @@ mod consumed_request_body_tests {
         }
         assert_eq!(consumed, body);
         assert!(session.as_mut().is_body_done());
+        session.set_release_write_timeout(release_total);
 
         let mut h2s = stream_to(origin).await;
         let mut peer = HttpPeer::new("127.0.0.1:1", false, String::new());
@@ -3064,6 +3135,71 @@ mod consumed_request_body_tests {
             "the origin read for longer than one read timeout"
         );
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer:.200}");
+        assert_eq!(
+            answer.bytes().filter(|b| *b == b'Z').count(),
+            LARGE,
+            "the origin must receive the whole release"
+        );
+    }
+
+    /// A release bounded by its session's total is cut there however often the origin
+    /// grants: every grant here arrives a `PACE` after the last, well inside the per-grant
+    /// write timeout and renewing the read timeout, and the whole release cannot arrive in
+    /// six paces. It fails as a write timeout, at once — not a read timeout later, waiting
+    /// on an answer the origin can never send for a body it was never given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_release_is_cut_at_its_total_however_often_the_origin_grants() {
+        let upload = vec![b'u'; LARGE];
+        let adapted = Bytes::from(vec![b'Z'; LARGE]);
+        let head = format!(
+            "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: {LARGE}\r\n\r\n"
+        );
+        let total = PACE * 6;
+        let started = std::time::Instant::now();
+        let (error, _, answer) = consumed_then_proxied_within(
+            Origin::SlowEcho,
+            &head,
+            &upload,
+            Some(adapted),
+            Some(total),
+        )
+        .await;
+        let error = error.expect("the release is cut");
+        assert_eq!(error.etype(), &WriteTimedout, "as a write timeout: {error}");
+        assert_eq!(
+            error.esource(),
+            &ErrorSource::Upstream,
+            "the upstream's: {error}"
+        );
+        assert!(
+            started.elapsed() < total + READ_TIMEOUT,
+            "at its total, not a read timeout after it ({:?})",
+            started.elapsed()
+        );
+        assert!(
+            !answer.starts_with("HTTP/1.1 200"),
+            "the origin must not be given the whole release: {answer:.200}"
+        );
+    }
+
+    /// The control: a total the release fits inside cuts nothing, so the cut above is the
+    /// total's and not a release that fails whatever it is given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_release_inside_its_total_is_given_all_of_it() {
+        let upload = vec![b'u'; LARGE];
+        let adapted = Bytes::from(vec![b'Z'; LARGE]);
+        let head = format!(
+            "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: {LARGE}\r\n\r\n"
+        );
+        let (error, _, answer) = consumed_then_proxied_within(
+            Origin::SlowEcho,
+            &head,
+            &upload,
+            Some(adapted),
+            Some(Duration::from_secs(30)),
+        )
+        .await;
+        assert!(error.is_none(), "{error:?}");
         assert_eq!(
             answer.bytes().filter(|b| *b == b'Z').count(),
             LARGE,
