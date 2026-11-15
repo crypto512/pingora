@@ -798,8 +798,10 @@ where
     /// The peer's `write_timeout` bounds each grant, so an upstream that grants a window a
     /// little inside it, again and again, holds a released body for as long as it keeps
     /// doing so; the read timeout cannot end it either, since each grant the upstream
-    /// accepts renews it (§19). Only the time spent waiting for a grant is charged, so a
-    /// loop busy with the response is not cut for that. A cut ends the stream with
+    /// accepts renews it (§19). The total is wall-clock from the release's start — time the
+    /// loop spends relaying an early response counts too, or a client reading it slowly
+    /// would keep the release pending as long as it liked — so size it for the slowest
+    /// release the caller means to allow. A cut ends the stream with
     /// `RST_STREAM(CANCEL)` and fails the request as `WriteTimedout`. The h1 driver needs
     /// none of this: it writes the release in one `write_body`, which `write_timeout`
     /// already bounds as a whole.
