@@ -651,8 +651,11 @@ where
                 .await?;
             release = Some(data.unwrap_or_default());
         }
-        // What the release may spend waiting on the upstream's window, in all.
-        let mut release_budget = session.release_write_timeout();
+        // When the release must be done by, from its start. A total too large to add is no
+        // deadline at all, as `tokio::time::timeout` treats one.
+        let release_deadline = session
+            .release_write_timeout()
+            .and_then(|total| std::time::Instant::now().checked_add(total));
 
         // retry, send buffer if it exists
         #[cfg(not(feature = "early_body_buffer"))]
@@ -852,7 +855,7 @@ where
                 // (`Session::set_release_write_timeout`; the stream is reset on the way
                 // out). Any other failed write is handled as the body read's is above: the
                 // request is done, and the response is still drained.
-                released = release_one_grant(client_body, &mut release, write_timeout, &mut release_budget), if release.is_some() => {
+                released = release_one_grant(client_body, &mut release, write_timeout, release_deadline), if release.is_some() => {
                     match released {
                         Ok(ended) => {
                             if let Some(progress) = progress {
@@ -863,7 +866,8 @@ where
                             }
                         }
                         Err(e) if e.etype() == &WriteTimedout
-                            && release_budget == Some(Duration::ZERO) =>
+                            && release_deadline
+                                .is_some_and(|deadline| std::time::Instant::now() >= deadline) =>
                         {
                             return Err(e.into_up());
                         }
@@ -1447,30 +1451,17 @@ where
     }
 }
 
-/// Charges the time one wait for a grant took to the release's budget when the wait ends,
-/// however it ends.
-struct ReleaseWait<'a> {
-    left: &'a mut Duration,
-    since: std::time::Instant,
-}
-
-impl Drop for ReleaseWait<'_> {
-    fn drop(&mut self) {
-        *self.left = self.left.saturating_sub(self.since.elapsed());
-    }
-}
-
 /// Write one flow-control grant of a released request body, ending the stream with its
 /// last byte — or, for a release that is empty, a standalone END_STREAM. Returns whether
 /// the stream was ended. Pends forever on no release, so a select branch can hold it
 /// disabled.
 ///
-/// Each wait for a grant is bounded by `write_timeout`, as [`write_body`]'s is, and all of
-/// them together by `budget`, what is left of the session's
-/// [`release_write_timeout`](Session::set_release_write_timeout): the time each wait took
-/// is charged to it when the wait ends — granted, timed out, or cancelled by the duplex
-/// `select!` taking another branch — so only time spent waiting on the upstream's window
-/// is spent, however the waits are split up.
+/// Each wait for a grant is bounded by `write_timeout`, as [`write_body`]'s is, and the
+/// release as a whole by `deadline`, the wall-clock end of the session's
+/// [`release_write_timeout`](Session::set_release_write_timeout). Wall-clock on purpose:
+/// time the duplex loop spends on the response counts too, or an upstream that answers
+/// early to a client reading slowly could keep the release pending for as long as that
+/// client takes.
 ///
 /// Cancel-safe: the only await is the grant, and a grant not yet spent stays assigned to
 /// the stream for the next call.
@@ -1478,7 +1469,7 @@ async fn release_one_grant(
     writer: &mut h2::SendStream<Bytes>,
     release: &mut Option<Bytes>,
     write_timeout: Option<Duration>,
-    budget: &mut Option<Duration>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<bool> {
     let Some(remaining) = release.as_mut() else {
         return std::future::pending().await;
@@ -1496,11 +1487,8 @@ async fn release_one_grant(
             Some(ready) => ready.or_err(H2Error, "while waiting for capacity"),
         }
     };
-    let left = *budget;
-    let _spent = budget.as_mut().map(|left| ReleaseWait {
-        left,
-        since: std::time::Instant::now(),
-    });
+    let left =
+        deadline.map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
     let granted = match (write_timeout, left) {
         (None, None) => grant.await?,
         (write_timeout, left) => {
