@@ -895,8 +895,11 @@ where
                 // response keeps flowing beside it and every grant the upstream accepted
                 // renews the read timeout. A release whose total is spent fails the request
                 // (`Session::set_release_write_timeout`; the stream is reset on the way
-                // out). Any other failed write is handled as the body read's is above: the
-                // request is done, and the response is still drained.
+                // out). Any other failed write stops the release, and the response still
+                // decides the attempt, as a failed body write does above. The downstream's
+                // state is left as it is, not stopped: its body was read to its end before
+                // the dial, so a finished downstream stays reusable with nothing to drain,
+                // and is still watched for the client leaving.
                 released = release_one_grant(client_body, &mut release, write_timeout, release_deadline), if release.is_some() => {
                     match released {
                         Ok(ended) => {
@@ -914,9 +917,12 @@ where
                             return Err(e.into_up());
                         }
                         Err(e) => {
-                            warn!("Upstream h2 body send error: {e}");
+                            let e = e.into_up();
+                            self.log_upstream_body_write_error(session, ctx, client_body, &e);
                             release = None;
-                            downstream_state.to_errored();
+                            // Hand back what the release reserved, so the connection's
+                            // window goes to streams still sending.
+                            client_body.reserve_capacity(0);
                         }
                     }
                 },
@@ -3569,21 +3575,34 @@ mod request_body_progress_tests {
             }
             while conn.accept().await.is_some() {}
         });
+        h2_stream_over(client_io).await
+    }
+
+    /// The proxy's side of an h2 connection over `client_io`: one stream, ready to send.
+    pub(super) async fn h2_stream_over(client_io: tokio::io::DuplexStream) -> Http2Session {
+        let conn = h2_connection_over(client_io, 1).await;
+        conn.spawn_stream().await.unwrap().expect("a stream slot")
+    }
+
+    /// The proxy's side of an h2 connection over `client_io`, carrying up to `max_streams`.
+    pub(super) async fn h2_connection_over(
+        client_io: tokio::io::DuplexStream,
+        max_streams: usize,
+    ) -> ConnectionRef {
         let (send_req, connection) = h2::client::handshake(client_io).await.unwrap();
         let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             let _ = connection.await;
             let _ = closed_tx.send(true);
         });
-        let conn = ConnectionRef::new(
+        ConnectionRef::new(
             send_req,
             closed_rx,
             Arc::new(AtomicBool::new(false)),
             0,
-            1,
+            max_streams,
             Digest::default(),
-        );
-        conn.spawn_stream().await.unwrap().expect("a stream slot")
+        )
     }
 
     /// Proxy one h1 upload of `CHUNKS` chunks, `PACE` apart — or, `stalled`, only half of
@@ -3669,9 +3688,13 @@ mod request_body_progress_tests {
 
 #[cfg(test)]
 mod consumed_request_body_tests {
-    use super::request_body_progress_tests::{stream_to, Origin, PACE};
+    use super::request_body_progress_tests::{
+        h2_connection_over, h2_stream_over, stream_to, Origin, PACE,
+    };
     use super::*;
+    use pingora_core::connectors::http::v2::ConnectionRef;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::{oneshot, Notify};
 
     const UPLOAD: &[u8] = b"upload-body!";
     /// The adaptation a REQMOD service hands back: the upload's length, so the forwarded
@@ -3685,7 +3708,62 @@ mod consumed_request_body_tests {
 
     /// A proxy shaped like an ICAP REQMOD client: the body was read whole before the
     /// upstream was dialled, and its adaptation is released at the one end-of-stream.
-    struct ReleaseAdapted;
+    /// `name`, when set, is the request's summary, so a test can find its own request in
+    /// the proxy's log ([`release_failure_logged`]).
+    #[derive(Default)]
+    struct ReleaseAdapted {
+        name: &'static str,
+    }
+
+    /// The proxy's log, read for one line: that a request's release failed
+    /// (`log_upstream_body_write_error`), the one thing it does when it gives up on a release
+    /// that the wire does not show. Installed once for the test binary, at debug level, so
+    /// both of that line's levels are written.
+    struct ReleaseFailureLog {
+        waiting: std::sync::Mutex<Vec<(&'static str, Arc<Notify>)>>,
+    }
+
+    static RELEASE_FAILURE_LOG: ReleaseFailureLog = ReleaseFailureLog {
+        waiting: std::sync::Mutex::new(Vec::new()),
+    };
+
+    impl log::Log for ReleaseFailureLog {
+        fn enabled(&self, _metadata: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            let line = record.args().to_string();
+            if !(line.starts_with("Upstream h2 body send error")
+                || line.starts_with("Upstream h2 stopped the request body early"))
+            {
+                return;
+            }
+            for (name, logged) in self.waiting.lock().unwrap().iter() {
+                if line.ends_with(name) {
+                    logged.notify_one();
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// Notified when the proxy logs that the release of the request named `name` failed.
+    fn release_failure_logged(name: &'static str) -> Arc<Notify> {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&RELEASE_FAILURE_LOG).expect("no other logger in this test binary");
+            log::set_max_level(log::LevelFilter::Debug);
+        });
+        let logged = Arc::new(Notify::new());
+        RELEASE_FAILURE_LOG
+            .waiting
+            .lock()
+            .unwrap()
+            .push((name, logged.clone()));
+        logged
+    }
 
     #[async_trait]
     impl ProxyHttp for ReleaseAdapted {
@@ -3717,6 +3795,86 @@ mod consumed_request_body_tests {
             }
             Ok(())
         }
+
+        fn request_summary(&self, session: &Session, _ctx: &Self::CTX) -> String {
+            if self.name.is_empty() {
+                session.as_ref().request_summary()
+            } else {
+                self.name.to_string()
+            }
+        }
+    }
+
+    /// An h2 origin that never reads the request body — so it grants nothing past the
+    /// initial window — and answers `413` once `answer_on` is notified, or after `fallback`
+    /// if it never is. Returns the proxy's stream to it and whether it was notified.
+    async fn refusing_origin(
+        answer_on: Arc<Notify>,
+        fallback: Duration,
+    ) -> (Http2Session, oneshot::Receiver<bool>) {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let (notified_tx, notified_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            if let Some(Ok((request, mut respond))) = conn.accept().await {
+                tokio::spawn(async move {
+                    // Held unread, so the request's window is never released.
+                    let _unread = request.into_body();
+                    let notified = tokio::time::timeout(fallback, answer_on.notified())
+                        .await
+                        .is_ok();
+                    let _ = notified_tx.send(notified);
+                    let head = http::Response::builder().status(413).body(()).unwrap();
+                    if let Ok(mut send) = respond.send_response(head, false) {
+                        let _ = send.send_data(Bytes::from_static(b"too large"), true);
+                    }
+                });
+            }
+            while conn.accept().await.is_some() {}
+        });
+        (h2_stream_over(client_io).await, notified_rx)
+    }
+
+    /// An h1 session whose request (`head`, then `body`) was read whole before any upstream
+    /// is dialled, as `request_filter` does, with the client's two halves.
+    async fn consumed_session(
+        head: &str,
+        body: &[u8],
+    ) -> (
+        Session,
+        tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    ) {
+        // Room for the whole request and answer, so neither side waits on the other.
+        let (client, server) = tokio::io::duplex(4 * LARGE);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        client_write.write_all(head.as_bytes()).await.unwrap();
+        client_write.write_all(body).await.unwrap();
+        let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+        session
+            .read_request()
+            .await
+            .expect("the request head parses");
+        let mut consumed = Vec::new();
+        while let Some(chunk) = session
+            .read_request_body()
+            .await
+            .expect("the request body reads")
+        {
+            consumed.extend_from_slice(&chunk);
+        }
+        assert_eq!(consumed, body);
+        assert!(session.as_mut().is_body_done());
+        (session, client_read, client_write)
+    }
+
+    /// The upstream peer the tests proxy to: reads bounded by `READ_TIMEOUT`, each write
+    /// by `write_timeout`.
+    fn peer_writing_within(write_timeout: Duration) -> HttpPeer {
+        let mut peer = HttpPeer::new("127.0.0.1:1", false, String::new()).unwrap();
+        peer.options.read_timeout = Some(READ_TIMEOUT);
+        peer.options.write_timeout = Some(write_timeout);
+        peer
     }
 
     /// Proxy one h1 request (`head`, then `body`) to an h2 `origin` after reading its whole
@@ -3737,51 +3895,273 @@ mod consumed_request_body_tests {
         origin: Origin,
         head: &str,
         body: &[u8],
-        mut ctx: Option<Bytes>,
+        ctx: Option<Bytes>,
         release_total: Option<Duration>,
     ) -> (Option<Box<Error>>, Option<Bytes>, String) {
-        let proxy = HttpProxy::new(ReleaseAdapted, Arc::new(ServerConf::default()));
-        // Room for the whole request and answer, so neither side waits on the other.
-        let (client, server) = tokio::io::duplex(4 * LARGE);
-        let (mut client_read, mut client_write) = tokio::io::split(client);
-        client_write.write_all(head.as_bytes()).await.unwrap();
-        client_write.write_all(body).await.unwrap();
-        let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
-        session
-            .read_request()
-            .await
-            .expect("the request head parses");
-        let mut consumed = Vec::new();
-        while let Some(chunk) = session
-            .read_request_body()
-            .await
-            .expect("the request body reads")
-        {
-            consumed.extend_from_slice(&chunk);
-        }
-        assert_eq!(consumed, body);
-        assert!(session.as_mut().is_body_done());
-        session.set_release_write_timeout(release_total);
+        let (_, error, unreleased, answer) = consumed_then_proxied_by(
+            ReleaseAdapted::default(),
+            stream_to(origin).await,
+            head,
+            body,
+            ctx,
+            release_total,
+            READ_TIMEOUT,
+        )
+        .await;
+        (error, unreleased, answer)
+    }
 
-        let mut h2s = stream_to(origin).await;
-        let mut peer = HttpPeer::new("127.0.0.1:1", false, String::new()).unwrap();
-        peer.options.read_timeout = Some(READ_TIMEOUT);
-        peer.options.write_timeout = Some(READ_TIMEOUT);
-        let (_, error) = proxy
+    /// [`consumed_then_proxied_within`] through `proxy` on the upstream stream `h2s`, with
+    /// each upstream write bounded by `write_timeout`, also returning whether the client's
+    /// connection was left reusable.
+    async fn consumed_then_proxied_by(
+        proxy: ReleaseAdapted,
+        mut h2s: Http2Session,
+        head: &str,
+        body: &[u8],
+        mut ctx: Option<Bytes>,
+        release_total: Option<Duration>,
+        write_timeout: Duration,
+    ) -> (bool, Option<Box<Error>>, Option<Bytes>, String) {
+        let proxy = HttpProxy::new(proxy, Arc::new(ServerConf::default()));
+        let (mut session, mut client_read, client_write) = consumed_session(head, body).await;
+        session.set_release_write_timeout(release_total);
+        let peer = peer_writing_within(write_timeout);
+        let (reusable, error) = proxy
             .proxy_down_to_up(&mut session, &mut h2s, &peer, &mut ctx)
             .await;
         drop(session);
         let mut answer = Vec::new();
         let _ = client_read.read_to_end(&mut answer).await;
         drop(client_write);
-        (error, ctx, String::from_utf8_lossy(&answer).into_owned())
+        (
+            reusable,
+            error,
+            ctx,
+            String::from_utf8_lossy(&answer).into_owned(),
+        )
+    }
+
+    /// An origin that stops granting window to a release and answers the upload early (a
+    /// `413`) has refused the body, not the client: the release's write fails, the answer is
+    /// delivered whole, and the client's connection stays reusable — its upload was read to
+    /// its end before the dial, so there is nothing left on it to drain. Ordered, not raced:
+    /// the origin answers only once the proxy has logged the release's failure, and the test
+    /// asserts it was that signal, not the fallback, that let it answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_release_the_origin_stops_accepting_leaves_the_client_connection_reusable() {
+        let upload = vec![b'u'; LARGE];
+        let head = format!(
+            "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: {LARGE}\r\n\r\n"
+        );
+        let proxy = ReleaseAdapted {
+            name: "release-refused-early",
+        };
+        // Inside the read timeout, so a release that never fails is answered, not cut.
+        let (h2s, notified) =
+            refusing_origin(release_failure_logged(proxy.name), READ_TIMEOUT / 2).await;
+        let (reusable, error, unreleased, answer) = consumed_then_proxied_by(
+            proxy,
+            h2s,
+            &head,
+            &upload,
+            Some(Bytes::from(vec![b'Z'; LARGE])),
+            None,
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(
+            notified.await,
+            Ok(true),
+            "the release's failure must be logged before the origin answers"
+        );
+        assert!(error.is_none(), "{error:?}");
+        assert!(
+            unreleased.is_none(),
+            "the filter must be given its end-of-stream"
+        );
+        assert!(answer.starts_with("HTTP/1.1 413"), "{answer:.200}");
+        assert!(answer.contains("too large"), "{answer:.200}");
+        assert!(
+            reusable,
+            "the origin refused the body; the client's connection must stay reusable"
+        );
+    }
+
+    /// A release that failed leaves its downstream watched: a client that leaves while the
+    /// origin has not answered is let go at once, the attempt ending on the downstream's
+    /// close — not held until the upstream read timeout, which also marks the whole upstream
+    /// connection for shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_leaves_after_its_release_failed_is_let_go_at_once() {
+        let upload = vec![b'u'; LARGE];
+        let head = format!(
+            "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: {LARGE}\r\n\r\n"
+        );
+        let proxy = ReleaseAdapted {
+            name: "release-failed-client-leaves",
+        };
+        let failure_logged = release_failure_logged(proxy.name);
+        let proxy = HttpProxy::new(proxy, Arc::new(ServerConf::default()));
+        // An origin that answers only well past the read timeout.
+        let (mut h2s, _) = refusing_origin(Arc::new(Notify::new()), READ_TIMEOUT * 20).await;
+        let (mut session, client_read, client_write) = consumed_session(&head, &upload).await;
+        let client = tokio::spawn(async move {
+            let logged = tokio::time::timeout(READ_TIMEOUT * 4, failure_logged.notified())
+                .await
+                .is_ok();
+            drop((client_read, client_write));
+            logged
+        });
+        let peer = peer_writing_within(Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        let (_, error) = proxy
+            .proxy_down_to_up(
+                &mut session,
+                &mut h2s,
+                &peer,
+                &mut Some(Bytes::from(vec![b'Z'; LARGE])),
+            )
+            .await;
+        let took = started.elapsed();
+        assert!(
+            client.await.unwrap(),
+            "the client leaves once the release's failure is logged"
+        );
+        let error = error.expect("a client that left ends the attempt");
+        assert_eq!(error.esource, ErrorSource::Downstream, "{error:?}");
+        assert!(took < READ_TIMEOUT, "let go after {took:?}, not at once");
+    }
+
+    /// h2's default initial window: the connection's, in [`origin_sharing_its_window`].
+    const H2_DEFAULT_WINDOW: usize = 65_535;
+    /// The upload another stream sends on the connection a failed release shares: under
+    /// one window, so it needs only what the failed release is handed back.
+    const SECOND: usize = 32 * 1024;
+
+    /// An h2 origin serving two streams on one connection, told apart by path, with each
+    /// stream's window wider than any body here and the connection's left at h2's default:
+    /// the connection is what a stream waits on, in one queue. The release at `/upload` is
+    /// held unread, so it spends the connection's whole window and queues for more; once
+    /// `release_on` is notified the bytes it holds are released — a connection
+    /// `WINDOW_UPDATE` — and it is answered `413` once `/second`'s body has ended, or after
+    /// `fallback`. `/second` is read and released as it arrives, and answered `200`.
+    async fn origin_sharing_its_window(
+        release_on: Arc<Notify>,
+        fallback: Duration,
+    ) -> ConnectionRef {
+        let (client_io, server_io) = tokio::io::duplex(4 * LARGE);
+        let second_ended = Arc::new(Notify::new());
+        tokio::spawn(async move {
+            let mut conn = h2::server::Builder::new()
+                .initial_window_size(4 * LARGE as u32)
+                .handshake(server_io)
+                .await
+                .unwrap();
+            while let Some(Ok((request, mut respond))) = conn.accept().await {
+                let (release_on, second_ended) = (release_on.clone(), second_ended.clone());
+                tokio::spawn(async move {
+                    let second = request.uri().path() == "/second";
+                    let mut body = request.into_body();
+                    let status = if second {
+                        while let Some(Ok(chunk)) = body.data().await {
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                        }
+                        second_ended.notify_one();
+                        200
+                    } else {
+                        if tokio::time::timeout(fallback, release_on.notified())
+                            .await
+                            .is_ok()
+                        {
+                            let mut held = 0;
+                            while held < H2_DEFAULT_WINDOW {
+                                let Some(Ok(chunk)) = body.data().await else {
+                                    break;
+                                };
+                                held += chunk.len();
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                            }
+                        }
+                        let _ = tokio::time::timeout(fallback, second_ended.notified()).await;
+                        413
+                    };
+                    let head = http::Response::builder().status(status).body(()).unwrap();
+                    if let Ok(mut send) = respond.send_response(head, false) {
+                        let _ = send.send_data(Bytes::from_static(b"answered"), true);
+                    }
+                });
+            }
+        });
+        h2_connection_over(client_io, 2).await
+    }
+
+    /// A failed release hands back the window it reserved: when the origin grants the
+    /// connection's window again, it goes to another stream on that connection still
+    /// sending, not to the release that was given up — first in the connection's queue,
+    /// it would hold the window unspent until its stream closed, starving every other
+    /// upload on the connection. Ordered, not raced: the origin grants, and the second
+    /// upload starts, only once the proxy has logged the release's failure, so the release
+    /// queued first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_release_hands_its_window_to_the_other_streams_on_its_connection() {
+        let upload = vec![b'u'; LARGE];
+        let head = format!(
+            "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: {LARGE}\r\n\r\n"
+        );
+        let proxy = ReleaseAdapted {
+            name: "release-failed-window-handed-back",
+        };
+        let origin_grants = release_failure_logged(proxy.name);
+        let second_starts = release_failure_logged(proxy.name);
+        let conn = origin_sharing_its_window(origin_grants, READ_TIMEOUT / 2).await;
+        let released = conn.spawn_stream().await.unwrap().expect("a stream slot");
+        let mut second = conn
+            .spawn_stream()
+            .await
+            .unwrap()
+            .expect("a second stream slot");
+        let second_upload = async move {
+            let logged = tokio::time::timeout(READ_TIMEOUT, second_starts.notified())
+                .await
+                .is_ok();
+            let mut req = RequestHeader::build("POST", b"/second", None).unwrap();
+            req.insert_header("Host", "example.com").unwrap();
+            second.write_request_header(Box::new(req), false).unwrap();
+            let sent = tokio::time::timeout(
+                READ_TIMEOUT / 2,
+                second.write_request_body(Bytes::from(vec![b's'; SECOND]), true),
+            )
+            .await;
+            // Held until the release's attempt is over, so the stream is never reset.
+            (logged, sent, second)
+        };
+        let ((logged, sent, _second), (_, error, _, answer)) = tokio::join!(
+            second_upload,
+            consumed_then_proxied_by(
+                proxy,
+                released,
+                &head,
+                &upload,
+                Some(Bytes::from(vec![b'Z'; LARGE])),
+                None,
+                Duration::from_millis(100),
+            )
+        );
+        assert!(logged, "the release's failure must be logged");
+        assert!(
+            matches!(sent, Ok(Ok(()))),
+            "the second upload must be granted the window the failed release held: {sent:?}"
+        );
+        assert!(error.is_none(), "{error:?}");
+        assert!(answer.starts_with("HTTP/1.1 413"), "{answer:.200}");
     }
 
     /// Run a second proxy attempt for an upload of `len` bytes that the first attempt read
     /// whole with retry buffering on, against an origin that answers once it has the whole
     /// body; return the proxy's error and what the client was answered.
     async fn attempt_after_body_was_read(len: usize) -> (Option<Box<Error>>, String) {
-        let proxy = HttpProxy::new(ReleaseAdapted, Arc::new(ServerConf::default()));
+        let proxy = HttpProxy::new(ReleaseAdapted::default(), Arc::new(ServerConf::default()));
         let (client, server) = tokio::io::duplex(4 * LARGE);
         let (mut client_read, mut client_write) = tokio::io::split(client);
         // Chunked: with a `Content-Length` the h2 library itself refuses to end a stream short of
