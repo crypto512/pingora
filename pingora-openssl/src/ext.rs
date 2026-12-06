@@ -174,6 +174,20 @@ pub fn ssl_add_chain_cert(ssl: &mut SslRef, cert: &X509Ref) -> Result<(), ErrorS
     Ok(())
 }
 
+/// Refuse a server that does not support RFC 5746 secure renegotiation.
+///
+/// A client cannot tell such a server from a man in the middle splicing the client's handshake
+/// in as a renegotiation (CVE-2009-3555): only refusing the connection closes that. OpenSSL 3
+/// refuses such servers by default, but a system configuration (`OPENSSL_CONF`, `Options =
+/// UnsafeLegacyServerConnect` or `UnsafeLegacyRenegotiation`) turns either option on in every new
+/// context, so both are cleared here.
+pub fn ssl_ctx_refuse_insecure_legacy_servers(ctx: &mut openssl::ssl::SslContextBuilder) {
+    ctx.clear_options(
+        openssl::ssl::SslOptions::from_bits_retain(openssl_sys::SSL_OP_LEGACY_SERVER_CONNECT)
+            | openssl::ssl::SslOptions::ALLOW_UNSAFE_LEGACY_RENEGOTIATION,
+    );
+}
+
 /// Set renegotiation
 ///
 /// This function is specific to BoringSSL. This function is noop for OpenSSL.

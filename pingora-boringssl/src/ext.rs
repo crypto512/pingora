@@ -17,7 +17,7 @@
 use boring::error::ErrorStack;
 use boring::ex_data::Index;
 use boring::pkey::{HasPrivate, PKeyRef};
-use boring::ssl::{Ssl, SslAcceptor, SslRef};
+use boring::ssl::{Ssl, SslAcceptor, SslContextBuilder, SslOptions, SslRef};
 use boring::x509::store::X509StoreRef;
 use boring::x509::verify::X509VerifyParamRef;
 use boring::x509::X509Ref;
@@ -99,6 +99,24 @@ pub fn ssl_add_chain_cert(ssl: &mut SslRef, cert: &X509Ref) -> Result<(), ErrorS
     }
     Ok(())
 }
+
+/// Refuse a server that does not support RFC 5746 secure renegotiation.
+///
+/// A client cannot tell such a server from a man in the middle splicing the client's handshake
+/// in as a renegotiation (CVE-2009-3555): only refusing the connection closes that. BoringSSL
+/// connects to such servers by default (`SSL_OP_LEGACY_SERVER_CONNECT` is in `SSL_OP_ALL`);
+/// OpenSSL 3 refuses them.
+/// See <https://commondatastorage.googleapis.com/chromium-boringssl-docs/ssl.h.html#SSL_OP_LEGACY_SERVER_CONNECT>
+pub fn ssl_ctx_refuse_insecure_legacy_servers(ctx: &mut SslContextBuilder) {
+    ctx.clear_options(
+        SslOptions::from_bits_retain(boring_sys::SSL_OP_LEGACY_SERVER_CONNECT as _)
+            | SslOptions::ALLOW_UNSAFE_LEGACY_RENEGOTIATION,
+    );
+}
+
+// A BoringSSL whose `SSL_OP_LEGACY_SERVER_CONNECT` is 0 (an older one, through
+// `BORING_BSSL_PATH`) would make the clear above change nothing: such a build fails here.
+const _: () = assert!(boring_sys::SSL_OP_LEGACY_SERVER_CONNECT != 0);
 
 /// Set renegotiation
 ///
