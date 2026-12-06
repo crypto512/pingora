@@ -23,9 +23,9 @@ use crate::protocols::tls::client::handshake;
 use crate::protocols::tls::SslStream;
 use crate::protocols::IO;
 use crate::tls::ext::{
-    add_host, clear_error_stack, ssl_add_chain_cert, ssl_set_groups_list,
-    ssl_set_renegotiate_mode_freely, ssl_set_verify_cert_store, ssl_use_certificate,
-    ssl_use_private_key, ssl_use_second_key_share,
+    add_host, clear_error_stack, ssl_add_chain_cert, ssl_ctx_refuse_insecure_legacy_servers,
+    ssl_set_groups_list, ssl_set_renegotiate_mode_freely, ssl_set_verify_cert_store,
+    ssl_use_certificate, ssl_use_private_key, ssl_use_second_key_share,
 };
 use crate::tls::ssl::{
     SslConnector, SslConnectorBuilder, SslFiletype, SslMethod, SslVerifyMode, SslVersion,
@@ -69,15 +69,16 @@ const SIGALG_LIST: &str = "ecdsa_secp256r1_sha256\
     :ecdsa_secp521r1_sha512";
 
 /**
- * Enabled curves for ECDHE (signature key exchange).
- * As of 4/10/2023, the only addition to boringssl's defaults is SECP521R1.
+ * Enabled groups for key exchange: the post-quantum hybrid X25519MLKEM768 first, then the
+ * classical curves, SECP521R1 beside boringssl's defaults.
  *
- * N.B. The ordering of these curves is important. The boringssl library will select the first one
- * as a guess when negotiating a handshake with a server using TLSv1.3. We should opt for curves
- * that are both computationally cheaper and more supported.
+ * In TLSv1.3 boringssl sends a key share for the first post-quantum group and one for the first
+ * classical group (its own pairing, whatever `second_keyshare` says): X25519MLKEM768 and X25519,
+ * so a server with or without post-quantum support finds a share it accepts, with no extra round
+ * trip. The order states the client's preference: post-quantum first.
  */
 #[cfg(feature = "boringssl")]
-const BORINGSSL_CURVES_LIST: &str = "X25519:P-256:P-384:P-521";
+const BORINGSSL_CURVES_LIST: &str = "X25519MLKEM768:X25519:P-256:P-384:P-521";
 
 static INIT_CA_ENV: Once = Once::new();
 fn init_ssl_cert_env_vars() {
@@ -121,6 +122,8 @@ fn builder(options: Option<ConnectorOptions>) -> SslConnectorBuilder {
     builder
         .set_min_proto_version(Some(SslVersion::TLS1))
         .unwrap();
+    // A server without RFC 5746 secure renegotiation is refused (CVE-2009-3555).
+    ssl_ctx_refuse_insecure_legacy_servers(&mut builder);
     if let Some(conf) = options.as_ref() {
         if let Some(verify_hook) = conf.tls_verify_hook.as_ref() {
             if conf.ca_file.is_some() {
@@ -419,23 +422,18 @@ mod tests {
     use crate::upstreams::peer::HttpPeer;
     use tokio::io::DuplexStream;
 
-    #[cfg(feature = "boringssl")]
     use crate::tls::{pkey::PKey, x509::X509};
-    #[cfg(feature = "boringssl")]
     use crate::upstreams::peer::BasicPeer;
     #[cfg(feature = "boringssl")]
     use std::sync::Mutex;
 
     // `verify-leaf.crt` is issued to `verify.test` by `verify-ca.crt`; both expire in 2126.
-    #[cfg(feature = "boringssl")]
     const SNI: &str = "verify.test";
 
-    #[cfg(feature = "boringssl")]
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(format!("{}/tests/certs/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
     }
 
-    #[cfg(feature = "boringssl")]
     fn base_peer(trust_ca: bool) -> BasicPeer {
         let mut peer = BasicPeer::new("127.0.0.1:443");
         peer.sni = SNI.to_string();
@@ -495,6 +493,105 @@ mod tests {
             .expect("server handshake finished")
             .unwrap();
         (result, server_err)
+    }
+
+    /// The origin leg offers post-quantum key exchange: a server accepting X25519MLKEM768 alone
+    /// completes a handshake with the connector's own groups.
+    #[cfg(feature = "boringssl")]
+    #[tokio::test]
+    async fn the_connector_offers_post_quantum_key_exchange() {
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        builder
+            .set_certificate(&X509::from_pem(&fixture("verify-leaf.crt")).unwrap())
+            .unwrap();
+        builder
+            .set_private_key(&PKey::private_key_from_pem(&fixture("verify-leaf.key")).unwrap())
+            .unwrap();
+        builder.set_curves_list("X25519MLKEM768").unwrap();
+        let acceptor = builder.build();
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let server = tokio::spawn(async move {
+            let _ = accept(&acceptor, server).await;
+        });
+        let connector = super::Connector::new(None);
+        let result = connect(client, &base_peer(true), None, &connector.ctx).await;
+        server.abort();
+        let stream =
+            result.expect("a server accepting X25519MLKEM768 alone completes the handshake");
+        // Its share went in the first flight (boringssl sends the first post-quantum group's
+        // share beside the first classical one's), not after a HelloRetryRequest.
+        assert!(
+            !stream.ssl().used_hello_retry_request(),
+            "the X25519MLKEM768 share is sent in the ClientHello"
+        );
+    }
+
+    /// The refusal of a server without RFC 5746 leaves a compliant TLS 1.2 server reachable:
+    /// every other test here negotiates TLS 1.3, where renegotiation_info is not checked.
+    #[tokio::test]
+    async fn a_tls12_server_with_secure_renegotiation_is_reached() {
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        builder
+            .set_certificate(&X509::from_pem(&fixture("verify-leaf.crt")).unwrap())
+            .unwrap();
+        builder
+            .set_private_key(&PKey::private_key_from_pem(&fixture("verify-leaf.key")).unwrap())
+            .unwrap();
+        builder
+            .set_max_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        let acceptor = builder.build();
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let server = tokio::spawn(async move {
+            let _ = accept(&acceptor, server).await;
+        });
+        let connector = super::Connector::new(None);
+        let result = connect(client, &base_peer(true), None, &connector.ctx).await;
+        server.abort();
+        let stream = result.expect("a TLS 1.2 server with renegotiation_info is reached");
+        assert_eq!(stream.ssl().version_str(), "TLSv1.2");
+    }
+
+    /// A server without RFC 5746's renegotiation_info is refused at its ServerHello: a client
+    /// cannot tell such a server from a man in the middle splicing its handshake in as a
+    /// renegotiation (CVE-2009-3555), so the connector does not connect at all, as OpenSSL 3
+    /// refuses by default. The server here answers the ClientHello with a TLS 1.2 ServerHello
+    /// carrying no extension, the shape of a server that predates RFC 5746.
+    #[tokio::test]
+    async fn a_server_without_secure_renegotiation_is_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        let server = tokio::spawn(async move {
+            let mut client_hello = [0u8; 4096];
+            let _ = server.read(&mut client_hello).await;
+            // ServerHello: TLS 1.2, a fixed random, no session ID, TLS_RSA_WITH_AES_128_GCM_SHA256
+            // (AES128-GCM-SHA256, which the connector offers), no compression, no extensions.
+            let mut body = vec![0x03, 0x03];
+            body.extend_from_slice(&[0x5a; 32]);
+            body.extend_from_slice(&[0x00, 0x00, 0x9c, 0x00]);
+            let mut handshake = vec![0x02, 0x00, 0x00, body.len() as u8];
+            handshake.extend_from_slice(&body);
+            let mut record = vec![0x16, 0x03, 0x03, 0x00, handshake.len() as u8];
+            record.extend_from_slice(&handshake);
+            let _ = server.write_all(&record).await;
+            // Held open: a client that went on would wait for the certificate, not fail.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let connector = super::Connector::new(None);
+        let mut peer = base_peer(true);
+        peer.options.connection_timeout = Some(std::time::Duration::from_secs(2));
+        let err = connect(client, &peer, None, &connector.ctx)
+            .await
+            .expect_err("a server without renegotiation_info is refused");
+        server.abort();
+        assert!(
+            err.to_string()
+                .contains("UNSAFE_LEGACY_RENEGOTIATION_DISABLED")
+                || err
+                    .to_string()
+                    .contains("unsafe legacy renegotiation disabled"),
+            "refused for its missing renegotiation_info, not another reason: {err}"
+        );
     }
 
     #[cfg(feature = "boringssl")]
