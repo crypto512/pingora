@@ -2154,4 +2154,66 @@ mod tests {
             .expect("the upstream half did not finish when the downstream ended the tunnel")
             .expect("the tunnel ended cleanly");
     }
+
+    // A late end on a CHUNKED upgrade request carries the request body's last chunk, and ending
+    // that body is still owed: the terminator must reach the upstream before the first tunnel
+    // byte, or the upstream reads the tunnel as the next chunk-size line.
+    #[tokio::test]
+    async fn a_late_chunked_body_end_is_terminated_before_the_tunnel_carries_bytes() {
+        use tokio::io::AsyncReadExt;
+        const WIRE: &[u8] = b"5\r\nhello\r\n0\r\n\r\nping";
+
+        let proxy = HttpProxy::new(ResponseFilter101, Arc::new(ServerConf::default()));
+        let (stream, mut upstream) = tokio::io::duplex(1024);
+        let mut client = HttpSessionV1::new(Box::new(stream));
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header("Host", "example.com").unwrap();
+        req.insert_header("Upgrade", "websocket").unwrap();
+        req.insert_header("Connection", "Upgrade").unwrap();
+        req.insert_header("Transfer-Encoding", "chunked").unwrap();
+        client.write_request_header(Box::new(req)).await.unwrap();
+        read_until_head_end(&mut upstream).await;
+        upstream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            .await
+            .unwrap();
+
+        let (to_downstream, mut from_upstream) = mpsc::channel(4);
+        let (to_upstream, from_downstream) = mpsc::channel(4);
+        let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+        let upstream_half =
+            proxy.proxy_handle_upstream(&mut client, to_downstream, from_downstream, pipe_state);
+
+        let driver = async move {
+            // The 101 is read before the request's last chunk is handled.
+            let header = from_upstream.recv().await.unwrap();
+            assert!(matches!(header, HttpTask::Header(..)), "{header:?}");
+            to_upstream
+                .send(HttpTask::Body(Some(Bytes::from_static(b"hello")), true))
+                .await
+                .unwrap();
+            to_upstream
+                .send(HttpTask::UpgradedBody(
+                    Some(Bytes::from_static(b"ping")),
+                    false,
+                ))
+                .await
+                .unwrap();
+            let mut wire = vec![0; WIRE.len()];
+            let read = time::timeout(Duration::from_secs(5), upstream.read_exact(&mut wire)).await;
+            assert!(
+                matches!(read, Ok(Ok(_))) && wire == WIRE,
+                "the chunked body must be terminated before the tunnel bytes: {:?}",
+                String::from_utf8_lossy(&wire)
+            );
+            to_upstream
+                .send(HttpTask::UpgradedBody(None, true))
+                .await
+                .unwrap();
+            (from_upstream, upstream)
+        };
+
+        let (result, _keep) = tokio::join!(upstream_half, driver);
+        result.unwrap();
+    }
 }
