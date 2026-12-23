@@ -609,6 +609,13 @@ impl H2HandshakeSettings {
     }
 }
 
+/// How many cancelled streams a connection remembers for each stream it may have open, and
+/// the fewest and the most it remembers: the ratio, the floor and the default h2 applies to
+/// the streams a peer opens.
+const H2_RESET_STREAMS_PER_STREAM: usize = 2;
+const H2_MIN_RESET_STREAMS: usize = 50;
+const H2_MAX_RESET_STREAMS: usize = 8192;
+
 /// Perform an HTTP/2 handshake on the given stream with the given settings.
 pub async fn handshake(stream: Stream, settings: H2HandshakeSettings) -> Result<ConnectionRef> {
     use h2::client::Builder;
@@ -665,6 +672,16 @@ pub async fn handshake(stream: Stream, settings: H2HandshakeSettings) -> Result<
         .initial_max_send_streams(max_streams)
         // The limit for the server. Server push is not allowed, so this value doesn't matter
         .max_concurrent_streams(1)
+        // Without this, h2 sizes its memory of cancelled streams from the push limit above
+        // rather than from the requests this connection carries. A late frame on a stream it
+        // no longer remembers counts toward a lifetime limit that closes the connection: h2's
+        // guard against a server that keeps provoking resets, and what more cancellations than
+        // this, all unanswered at once, still spend.
+        .max_concurrent_reset_streams(
+            max_streams
+                .saturating_mul(H2_RESET_STREAMS_PER_STREAM)
+                .clamp(H2_MIN_RESET_STREAMS, H2_MAX_RESET_STREAMS),
+        )
         .max_frame_size(64 * 1024) // advise server to send larger frames
         .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
         .initial_window_size(stream_window)
